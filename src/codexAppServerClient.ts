@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import type {
     ClientNotification,
     ClientRequest,
@@ -28,10 +28,39 @@ type PendingRequest = {
     reject: (error: Error) => void;
 };
 
+type OutboundMessage = ClientRequest | ClientNotification | JsonRpcResponse;
+type WithoutRequestId<T> = T extends { id: RequestId } ? Omit<T, "id"> : never;
+type ClientRequestWithoutId = WithoutRequestId<ClientRequest>;
+
 export type CodexAppServerClientOptions = {
     codexBin?: string;
     timeoutMs?: number;
 };
+
+const CODEX_APP_SERVER_ARGS = ["app-server", "--listen", "stdio://"];
+const DEFAULT_TIMEOUT_MS = 15_000;
+
+const INITIALIZE_REQUEST = {
+    method: "initialize",
+    params: {
+        clientInfo: {
+            name: "codex-rate-limits-api",
+            title: "Codex Rate Limits API",
+            version: "1.0.50",
+        },
+        capabilities: {
+            experimentalApi: false,
+            requestAttestation: false,
+        },
+    },
+} satisfies ClientRequestWithoutId;
+
+const INITIALIZED_NOTIFICATION = { method: "initialized" } satisfies ClientNotification;
+
+const READ_RATE_LIMITS_REQUEST = {
+    method: "account/rateLimits/read",
+    params: undefined,
+} satisfies ClientRequestWithoutId;
 
 export class CodexAppServerError extends Error {
     constructor(message: string) {
@@ -47,6 +76,191 @@ export class CodexAppServerTimeoutError extends CodexAppServerError {
     }
 }
 
+class CodexAppServerSession {
+    private nextRequestId = 1;
+    private stdoutBuffer = "";
+    private stderrBuffer = "";
+    private closed = false;
+    private closeError: Error | undefined;
+    private readonly pendingRequests = new Map<RequestId, PendingRequest>();
+    private readonly timeout: ReturnType<typeof setTimeout>;
+
+    constructor(
+        private readonly child: ChildProcessWithoutNullStreams,
+        timeoutMs: number,
+    ) {
+        this.timeout = setTimeout(() => {
+            this.fail(new CodexAppServerTimeoutError("Codex App Server request timed out"));
+        }, timeoutMs);
+
+        child.stdout.on("data", (chunk: Buffer) => this.handleStdoutChunk(chunk));
+        child.stderr.on("data", (chunk: Buffer) => {
+            this.stderrBuffer += chunk.toString("utf8");
+        });
+        child.on("error", (error) => {
+            this.fail(new CodexAppServerError(`Failed to start Codex App Server: ${error.message}`));
+        });
+        child.on("exit", (code, signal) => {
+            if (!this.closed) {
+                this.fail(this.createExitError(code, signal));
+            }
+        });
+    }
+
+    static start(codexBin: string, timeoutMs: number) {
+        const child = spawn(codexBin, CODEX_APP_SERVER_ARGS, {
+            stdio: ["pipe", "pipe", "pipe"],
+        });
+
+        return new CodexAppServerSession(child, timeoutMs);
+    }
+
+    request(request: ClientRequestWithoutId): Promise<JsonValue | undefined> {
+        if (this.closed) {
+            return Promise.reject(this.closeError ?? new CodexAppServerError("Codex App Server process is closed"));
+        }
+
+        const id = this.nextRequestId++;
+        const message = { ...request, id } as ClientRequest;
+
+        return new Promise<JsonValue | undefined>((resolve, reject) => {
+            this.pendingRequests.set(id, { resolve, reject });
+
+            try {
+                this.writeMessage(message);
+            } catch (error) {
+                this.pendingRequests.delete(id);
+                reject(error instanceof Error ? error : new CodexAppServerError(String(error)));
+            }
+        });
+    }
+
+    notify(notification: ClientNotification) {
+        this.writeMessage(notification);
+    }
+
+    close() {
+        if (this.closed) {
+            return;
+        }
+
+        this.closed = true;
+        this.cleanup();
+        this.rejectPending(new CodexAppServerError("Codex App Server process closed"));
+    }
+
+    private handleStdoutChunk(chunk: Buffer) {
+        this.stdoutBuffer += chunk.toString("utf8");
+
+        let newlineIndex = this.stdoutBuffer.indexOf("\n");
+        while (newlineIndex >= 0) {
+            const line = this.stdoutBuffer.slice(0, newlineIndex).trim();
+            this.stdoutBuffer = this.stdoutBuffer.slice(newlineIndex + 1);
+
+            if (line.length > 0) {
+                this.handleMessage(line);
+            }
+
+            newlineIndex = this.stdoutBuffer.indexOf("\n");
+        }
+    }
+
+    private handleMessage(line: string) {
+        let message: JsonRpcResponse & JsonRpcServerRequest;
+
+        try {
+            message = JSON.parse(line);
+        } catch (error) {
+            this.fail(new CodexAppServerError(`Invalid JSON from Codex App Server: ${String(error)}`));
+            return;
+        }
+
+        if (typeof message.method === "string" && message.id !== undefined) {
+            this.writeMethodNotFound(message.id);
+            return;
+        }
+
+        if (message.id === undefined) {
+            return;
+        }
+
+        const pending = this.pendingRequests.get(message.id);
+        if (!pending) {
+            return;
+        }
+
+        this.pendingRequests.delete(message.id);
+
+        if (message.error) {
+            pending.reject(
+                new CodexAppServerError(
+                    message.error.message ?? `Codex App Server JSON-RPC error: ${message.error.code}`,
+                ),
+            );
+            return;
+        }
+
+        pending.resolve(message.result);
+    }
+
+    private writeMethodNotFound(id: RequestId) {
+        this.writeMessage({
+            id,
+            error: {
+                code: -32601,
+                message: "Method not found",
+            },
+        });
+    }
+
+    private writeMessage(message: OutboundMessage) {
+        if (this.closed) {
+            throw this.closeError ?? new CodexAppServerError("Codex App Server process is closed");
+        }
+
+        this.child.stdin.write(`${JSON.stringify(message)}\n`);
+    }
+
+    private fail(error: Error) {
+        if (this.closed) {
+            return;
+        }
+
+        this.closed = true;
+        this.closeError = error;
+        this.cleanup();
+        this.rejectPending(error);
+    }
+
+    private cleanup() {
+        clearTimeout(this.timeout);
+        this.child.stdin.end();
+
+        if (!this.child.killed) {
+            this.child.kill("SIGTERM");
+        }
+    }
+
+    private rejectPending(error: Error) {
+        for (const pending of this.pendingRequests.values()) {
+            pending.reject(error);
+        }
+
+        this.pendingRequests.clear();
+    }
+
+    private createExitError(code: number | null, signal: NodeJS.Signals | null) {
+        const detail = this.stderrBuffer.trim();
+        const suffix = detail ? `: ${detail}` : "";
+
+        return new CodexAppServerError(`Codex App Server exited with code ${code ?? signal}${suffix}`);
+    }
+}
+
+function asError(error: unknown) {
+    return error instanceof Error ? error : new CodexAppServerError(String(error));
+}
+
 /**
  * Codex App Serverをリクエスト単位で起動し、レートリミット取得RPCだけを呼び出します。
  */
@@ -54,7 +268,7 @@ export class CodexAppServerClient {
     private readonly codexBin: string;
     private readonly timeoutMs: number;
 
-    constructor({ codexBin = "codex", timeoutMs = 15_000 }: CodexAppServerClientOptions = {}) {
+    constructor({ codexBin = "codex", timeoutMs = DEFAULT_TIMEOUT_MS }: CodexAppServerClientOptions = {}) {
         this.codexBin = codexBin;
         this.timeoutMs = timeoutMs;
     }
@@ -63,180 +277,18 @@ export class CodexAppServerClient {
      * App Serverの `account/rateLimits/read` のresultをそのまま返します。
      */
     async readRateLimits(): Promise<GetAccountRateLimitsResponse> {
-        return new Promise<GetAccountRateLimitsResponse>((resolve, reject) => {
-            const child = spawn(this.codexBin, ["app-server", "--listen", "stdio://"], {
-                stdio: ["pipe", "pipe", "pipe"],
-            });
+        const session = CodexAppServerSession.start(this.codexBin, this.timeoutMs);
 
-            let nextRequestId = 1;
-            let stdoutBuffer = "";
-            let stderrBuffer = "";
-            let finished = false;
-            const pendingRequests = new Map<RequestId, PendingRequest>();
+        try {
+            await session.request(INITIALIZE_REQUEST);
+            session.notify(INITIALIZED_NOTIFICATION);
 
-            const timeout = setTimeout(() => {
-                finish(new CodexAppServerTimeoutError("Codex App Server request timed out"));
-            }, this.timeoutMs);
-
-            /**
-             * 終了時は未解決のRPCと子プロセスをまとめて片付けます。
-             */
-            const finish = (error?: Error, result?: GetAccountRateLimitsResponse) => {
-                if (finished) {
-                    return;
-                }
-
-                finished = true;
-                clearTimeout(timeout);
-
-                for (const pending of pendingRequests.values()) {
-                    pending.reject(error ?? new CodexAppServerError("Codex App Server process closed"));
-                }
-                pendingRequests.clear();
-
-                child.stdin.end();
-                if (!child.killed) {
-                    child.kill("SIGTERM");
-                }
-
-                if (error) {
-                    reject(error);
-                    return;
-                }
-
-                resolve(result as GetAccountRateLimitsResponse);
-            };
-
-            /**
-             * App Serverへ1行JSONとしてRPCメッセージを送信します。
-             */
-            const writeMessage = (message: ClientRequest | ClientNotification | JsonRpcResponse) => {
-                child.stdin.write(`${JSON.stringify(message)}\n`);
-            };
-
-            const sendRequest = (request: Omit<ClientRequest, "id">): Promise<JsonValue | undefined> => {
-                const id = nextRequestId++;
-                const message = { ...request, id } as ClientRequest;
-
-                return new Promise<JsonValue | undefined>((requestResolve, requestReject) => {
-                    pendingRequests.set(id, {
-                        resolve: requestResolve,
-                        reject: requestReject,
-                    });
-                    writeMessage(message);
-                });
-            };
-
-            /**
-             * stdoutはJSONLなので、チャンクを行単位に戻してから処理します。
-             */
-            const handleStdoutChunk = (chunk: Buffer) => {
-                stdoutBuffer += chunk.toString("utf8");
-
-                let newlineIndex = stdoutBuffer.indexOf("\n");
-                while (newlineIndex >= 0) {
-                    const line = stdoutBuffer.slice(0, newlineIndex).trim();
-                    stdoutBuffer = stdoutBuffer.slice(newlineIndex + 1);
-
-                    if (line.length > 0) {
-                        handleMessage(line);
-                    }
-
-                    newlineIndex = stdoutBuffer.indexOf("\n");
-                }
-            };
-
-            const handleMessage = (line: string) => {
-                let message: JsonRpcResponse & JsonRpcServerRequest;
-
-                try {
-                    message = JSON.parse(line);
-                } catch (error) {
-                    finish(new CodexAppServerError(`Invalid JSON from Codex App Server: ${String(error)}`));
-                    return;
-                }
-
-                if (typeof message.method === "string" && message.id !== undefined) {
-                    writeMessage({
-                        id: message.id,
-                        error: {
-                            code: -32601,
-                            message: "Method not found",
-                        },
-                    });
-                    return;
-                }
-
-                if (message.id === undefined) {
-                    return;
-                }
-
-                const pending = pendingRequests.get(message.id);
-                if (!pending) {
-                    return;
-                }
-
-                pendingRequests.delete(message.id);
-
-                if (message.error) {
-                    pending.reject(
-                        new CodexAppServerError(
-                            message.error.message ?? `Codex App Server JSON-RPC error: ${message.error.code}`,
-                        ),
-                    );
-                    return;
-                }
-
-                pending.resolve(message.result);
-            };
-
-            child.stdout.on("data", handleStdoutChunk);
-            child.stderr.on("data", (chunk: Buffer) => {
-                stderrBuffer += chunk.toString("utf8");
-            });
-            child.on("error", (error) => {
-                finish(new CodexAppServerError(`Failed to start Codex App Server: ${error.message}`));
-            });
-            child.on("exit", (code, signal) => {
-                if (!finished) {
-                    const detail = stderrBuffer.trim();
-                    const suffix = detail ? `: ${detail}` : "";
-                    finish(new CodexAppServerError(`Codex App Server exited with code ${code ?? signal}${suffix}`));
-                }
-            });
-
-            /**
-             * App Serverの初期化後、目的のレートリミットRPCだけを呼び出します。
-             */
-            void (async () => {
-                try {
-                    await sendRequest({
-                        method: "initialize",
-                        params: {
-                            clientInfo: {
-                                name: "codex-rate-limits-api",
-                                title: "Codex Rate Limits API",
-                                version: "1.0.50",
-                            },
-                            capabilities: {
-                                experimentalApi: false,
-                                requestAttestation: false,
-                            },
-                        },
-                    });
-
-                    writeMessage({ method: "initialized" });
-
-                    const rateLimits = await sendRequest({
-                        method: "account/rateLimits/read",
-                        params: undefined,
-                    });
-
-                    finish(undefined, rateLimits as GetAccountRateLimitsResponse);
-                } catch (error) {
-                    finish(error instanceof Error ? error : new CodexAppServerError(String(error)));
-                }
-            })();
-        });
+            const rateLimits = await session.request(READ_RATE_LIMITS_REQUEST);
+            return rateLimits as GetAccountRateLimitsResponse;
+        } catch (error) {
+            throw asError(error);
+        } finally {
+            session.close();
+        }
     }
 }
