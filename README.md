@@ -67,3 +67,7 @@ curl -H "Authorization: Bearer change-me" http://localhost:3000/
 bun test
 bun run format
 ```
+
+## License
+
+このプロジェクトは MIT License のもとで公開されています。詳細は [LICENSE](./LICENSE) を参照してください。
