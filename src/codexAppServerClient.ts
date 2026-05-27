@@ -46,7 +46,7 @@ const INITIALIZE_REQUEST = {
         clientInfo: {
             name: "codex-rate-limits-api",
             title: "Codex Rate Limits API",
-            version: "1.0.50",
+            version: "1.0.0",
         },
         capabilities: {
             experimentalApi: false,
