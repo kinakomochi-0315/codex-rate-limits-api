@@ -26,13 +26,13 @@ const rateLimitsResponse: GetAccountRateLimitsResponse = {
     rateLimitsByLimitId: null,
 };
 
-function createRequest(path = "/api", token?: string) {
+function createRequest(path = "/", token?: string) {
     return new Request(`http://localhost${path}`, {
         headers: token ? { Authorization: `Bearer ${token}` } : undefined,
     });
 }
 
-describe("GET /api", () => {
+describe("GET /", () => {
     test("Authorizationヘッダがない場合は401を返す", async () => {
         const app = createApp({
             apiToken,
@@ -51,7 +51,7 @@ describe("GET /api", () => {
             readRateLimits: async () => rateLimitsResponse,
         });
 
-        const response = await app.handle(createRequest("/api", "wrong-token"));
+        const response = await app.handle(createRequest("/", "wrong-token"));
 
         expect(response.status).toBe(401);
         expect(await response.json()).toEqual({ error: "unauthorized" });
@@ -63,7 +63,7 @@ describe("GET /api", () => {
             readRateLimits: async () => rateLimitsResponse,
         });
 
-        const response = await app.handle(createRequest("/api", apiToken));
+        const response = await app.handle(createRequest("/", apiToken));
 
         expect(response.status).toBe(200);
         expect(response.headers.get("cache-control")).toBe("no-store");
@@ -78,7 +78,7 @@ describe("GET /api", () => {
             },
         });
 
-        const response = await app.handle(createRequest("/api", apiToken));
+        const response = await app.handle(createRequest("/", apiToken));
 
         expect(response.status).toBe(502);
         expect(await response.json()).toEqual({
@@ -95,7 +95,7 @@ describe("GET /api", () => {
             },
         });
 
-        const response = await app.handle(createRequest("/api", apiToken));
+        const response = await app.handle(createRequest("/", apiToken));
 
         expect(response.status).toBe(504);
         expect(await response.json()).toEqual({
