@@ -63,7 +63,7 @@ function mapAppServerError(error: unknown): MappedError {
 export function createApp({ apiToken, readRateLimits }: CreateAppOptions) {
     const app = new Elysia();
 
-    app.get("/", async ({ request, set }) => {
+    app.get("/api/codex-rate-limits", async ({ request, set }) => {
         const bearerToken = extractBearerToken(request.headers.get("authorization"));
 
         if (bearerToken !== apiToken) {
